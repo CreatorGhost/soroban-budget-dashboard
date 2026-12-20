@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from './api';
 import type { SnapshotHistory } from './api';
-import { useHistory, useSecondHistory } from './useHistory';
+import { CANCELLED_MESSAGE, useHistory, useSecondHistory } from './useHistory';
 
 vi.mock('./api', async () => {
   const actual = await vi.importActual<typeof import('./api')>('./api');
@@ -18,9 +18,9 @@ function historyOf(commit: string): SnapshotHistory {
 
 // Answers each request only when the test says so, in any order.
 function controlledFetches() {
-  const requests: { resolve: (history: SnapshotHistory) => void; reject: (error: Error) => void }[] = [];
-  fetchHistory.mockImplementation(() => new Promise((resolve, reject) => {
-    requests.push({ resolve, reject });
+  const requests: { resolve: (history: SnapshotHistory) => void; reject: (error: Error) => void; signal?: AbortSignal }[] = [];
+  fetchHistory.mockImplementation((_source, options) => new Promise((resolve, reject) => {
+    requests.push({ resolve, reject, signal: options?.signal });
   }));
   return requests;
 }
@@ -38,7 +38,7 @@ describe('useHistory', () => {
 
     expect(result.current).toMatchObject({ source: '', state: { status: 'loading' } });
     await waitFor(() => expect(result.current.state).toEqual({ status: 'ready', history, fetchInfo: null }));
-    expect(fetchHistory).toHaveBeenCalledExactlyOnceWith('');
+    expect(fetchHistory).toHaveBeenCalledExactlyOnceWith('', { signal: expect.any(AbortSignal) });
   });
 
   const rateLimit = new api.RateLimitError('limited', null);
@@ -162,6 +162,57 @@ describe('useHistory', () => {
     expect(result.current.source).toBe('https://example.test/b.json');
     expect(result.current.state).toMatchObject({ status: 'ready', history: historyOf('b') });
   });
+
+  // #109
+  it('cancels the old request when another source is loaded, and never shows its error', async () => {
+    const requests = controlledFetches();
+    const { result } = renderHook(() => useHistory());
+
+    act(() => result.current.load('https://example.test/b.json'));
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(requests[1].signal?.aborted).toBe(false);
+    // A cancelled fetch rejects; that is not an error of the new source.
+    await act(async () => requests[0].reject(new TypeError('Failed to fetch')));
+    expect(result.current.state).toEqual({ status: 'loading' });
+    expect(result.current.refresh).toBeNull();
+
+    await act(async () => requests[1].resolve(historyOf('b')));
+    expect(result.current.state).toMatchObject({ status: 'ready', history: historyOf('b') });
+  });
+
+  it('cancels the request when the page goes away', () => {
+    const requests = controlledFetches();
+    const { unmount } = renderHook(() => useHistory());
+
+    unmount();
+    expect(requests[0].signal?.aborted).toBe(true);
+  });
+
+  it('cancel() stops the running request and says so', async () => {
+    const requests = controlledFetches();
+    const { result } = renderHook(() => useHistory());
+
+    act(() => result.current.cancel());
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(result.current.state).toEqual({ status: 'failed', error: new Error(CANCELLED_MESSAGE) });
+    await act(async () => requests[0].reject(new DOMException('cancelled', 'AbortError')));
+    expect(result.current.state).toEqual({ status: 'failed', error: new Error(CANCELLED_MESSAGE) });
+
+    // Loading again works as usual.
+    act(() => result.current.load(''));
+    expect(result.current.state).toEqual({ status: 'loading' });
+    await act(async () => requests[1].resolve(historyOf('a')));
+    expect(result.current.state).toMatchObject({ status: 'ready', history: historyOf('a') });
+  });
+
+  it('cancel() does nothing once the load has finished', async () => {
+    const requests = controlledFetches();
+    const { result } = renderHook(() => useHistory());
+    await act(async () => requests[0].resolve(historyOf('a')));
+
+    act(() => result.current.cancel());
+    expect(result.current.state).toMatchObject({ status: 'ready', history: historyOf('a') });
+  });
 });
 
 describe('useSecondHistory', () => {
@@ -199,6 +250,7 @@ describe('useSecondHistory', () => {
     const { result } = renderHook(() => useSecondHistory());
     act(() => result.current.load('https://example.test/b.json'));
     act(() => result.current.clear());
+    expect(requests[0].signal?.aborted).toBe(true);
     await act(async () => requests[0].resolve(historyOf('b')));
     expect(result.current.state).toBeNull();
   });

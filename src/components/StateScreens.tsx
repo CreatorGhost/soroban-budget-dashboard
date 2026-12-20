@@ -1,12 +1,34 @@
-import { AlertTriangle, Clock, RefreshCw, Settings } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, Clock, RefreshCw, Settings, X } from 'lucide-react';
 import type { RateLimitError } from '../api';
 import { Time } from './Time';
 
-export function LoadingScreen() {
+// How long a load runs before the reader is offered a Cancel button (#109). Most loads end well
+// before this, so the button does not flash up for them.
+export const CANCEL_AFTER_MS = 5_000;
+
+// With onCancel, a slow load gets a Cancel button after CANCEL_AFTER_MS.
+export function LoadingScreen({ onCancel }: { onCancel?: () => void } = {}) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!onCancel) return;
+    const timer = setTimeout(() => setSlow(true), CANCEL_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [onCancel]);
+
   return (
     <div className="glass-panel flex flex-col items-center justify-center h-80 text-[#00ff9d]">
       <RefreshCw className="w-10 h-10 animate-spin mb-6 text-[#00ff9d]" />
       <p className="text-sm tracking-widest uppercase animate-pulse">Loading the data...</p>
+      {onCancel && slow && (
+        <div className="mt-6 flex flex-col items-center gap-3">
+          <p className="text-xs text-[#00ff9d]/70">This is taking a while. The source may be slow or not answering.</p>
+          <button type="button" onClick={onCancel} className="glass-button px-4 py-2 text-xs uppercase flex items-center gap-2">
+            <X className="w-4 h-4" aria-hidden="true" />
+            Cancel
+          </button>
+        </div>
+      )}
     </div>
   );
 }

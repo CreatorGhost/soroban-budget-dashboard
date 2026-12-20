@@ -8,6 +8,8 @@ import App from './App';
 import * as api from './api';
 import type { Snapshot, SnapshotFunction, SnapshotHistory } from './api';
 import { RECENT_SOURCES_KEY } from './recentSources';
+import { CANCELLED_MESSAGE } from './useHistory';
+import { CANCEL_AFTER_MS } from './components/StateScreens';
 import { NUMBER_SETTINGS_KEY } from './numbers';
 import { TIME_SETTINGS_KEY } from './time';
 import { MUTED_ALERTS_KEY } from './mutedAlerts';
@@ -54,6 +56,21 @@ globalThis.ResizeObserver = class {
 } as unknown as typeof ResizeObserver;
 
 const fetchHistory = vi.mocked(api.fetchSnapshotHistory);
+// Every load can be cancelled (#109).
+const withSignal = { signal: expect.any(AbortSignal) };
+
+// Loads that never answer, like a server that keeps the connection open and sends nothing. Each
+// rejects only when it is cancelled, as fetch does. Gives the signal of every load.
+function hangingLoads() {
+  const signals: AbortSignal[] = [];
+  fetchHistory.mockImplementation((_source, options) => new Promise((_resolve, reject) => {
+    const signal = options?.signal;
+    if (!signal) return;
+    signals.push(signal);
+    signal.addEventListener('abort', () => reject(new DOMException('The request was cancelled.', 'AbortError')));
+  }));
+  return signals;
+}
 
 function fn(name: string, cpu: number): SnapshotFunction {
   return {
@@ -88,6 +105,67 @@ describe('Dashboard App UI Component', () => {
     fetchHistory.mockReturnValue(new Promise(() => {}));
     render(<App />);
     expect(screen.getByText(/Loading the data/i)).toBeInTheDocument();
+  });
+
+  describe('a slow load (#109)', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('offers a Cancel button after a few seconds, and cancelling stops the request', () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const signals = hangingLoads();
+      render(<App />);
+
+      act(() => { vi.advanceTimersByTime(CANCEL_AFTER_MS - 1); });
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(screen.getByText(/This is taking a while/)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(signals[0].aborted).toBe(true);
+      expect(screen.getByText('The data could not be loaded')).toBeInTheDocument();
+      expect(screen.getByText(CANCELLED_MESSAGE)).toBeInTheDocument();
+      expect(screen.queryByText(/Loading the data/i)).not.toBeInTheDocument();
+    });
+
+    it('waits again before offering Cancel for the next source', () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const signals = hangingLoads();
+      render(<App />);
+      act(() => { vi.advanceTimersByTime(CANCEL_AFTER_MS); });
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+
+      fireEvent.change(screen.getByPlaceholderText('Data source URL'), { target: { value: 'https://example.test/history.json' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh Data' }));
+      expect(signals[0].aborted).toBe(true);
+      expect(signals[1].aborted).toBe(false);
+      expect(screen.getByText(/Loading the data/i)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(CANCEL_AFTER_MS); });
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+    });
+
+    it('shows the new source, not an error from the cancelled one', async () => {
+      const signals = hangingLoads();
+      render(<App />);
+      fetchHistory.mockResolvedValue({ snapshots: [snapshot('abc1234', [fn('mint', 100)])] });
+
+      fireEvent.change(screen.getByPlaceholderText('Data source URL'), { target: { value: 'https://example.test/history.json' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh Data' }));
+
+      await screen.findByText('Resource use');
+      expect(signals[0].aborted).toBe(true);
+      expect(screen.queryByText('The data could not be loaded')).not.toBeInTheDocument();
+    });
+
+    it('says when a load ran out of time', async () => {
+      fetchHistory.mockRejectedValue(new api.TimeoutError(api.REQUEST_TIMEOUT_MS));
+      render(<App />);
+
+      expect(await screen.findByText('The data could not be loaded')).toBeInTheDocument();
+      expect(screen.getByText(/did not answer within 30 seconds/)).toBeInTheDocument();
+    });
   });
 
   it('displays an error message when data fetching fails', async () => {
@@ -293,7 +371,7 @@ describe('Dashboard App UI Component', () => {
 
     const note = await screen.findByRole('note', { name: 'Sample data' });
     expect(note).toHaveTextContent('not measurements of any contract');
-    expect(fetchHistory).toHaveBeenCalledWith('');
+    expect(fetchHistory).toHaveBeenCalledWith('', withSignal);
     expect(screen.queryByText(/RUN DEMO BUDGET TEST/)).not.toBeInTheDocument();
     expect(screen.queryByText(/TESTNET_SYNC_ACTIVE/)).not.toBeInTheDocument();
   });
@@ -308,7 +386,7 @@ describe('Dashboard App UI Component', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh Data' }));
 
     await screen.findByText('Resource use');
-    expect(fetchHistory).toHaveBeenLastCalledWith('https://example.test/history.json');
+    expect(fetchHistory).toHaveBeenLastCalledWith('https://example.test/history.json', withSignal);
     expect(screen.queryByRole('note', { name: 'Sample data' })).not.toBeInTheDocument();
   });
 
@@ -1540,7 +1618,7 @@ describe('Dashboard App UI Component', () => {
       await screen.findByText('Resource use');
 
       applyUrl(url);
-      await waitFor(() => expect(fetchHistory).toHaveBeenLastCalledWith(url));
+      await waitFor(() => expect(fetchHistory).toHaveBeenLastCalledWith(url, withSignal));
       await waitFor(() => expect(screen.queryByText(/Loading the data/)).not.toBeInTheDocument());
 
       fireEvent.focus(screen.getByPlaceholderText('Data source URL'));
@@ -1559,7 +1637,7 @@ describe('Dashboard App UI Component', () => {
         await screen.findByText('Resource use');
 
         applyUrl(url);
-        await waitFor(() => expect(fetchHistory).toHaveBeenLastCalledWith(url));
+        await waitFor(() => expect(fetchHistory).toHaveBeenLastCalledWith(url, withSignal));
         expect(screen.getByText('Resource use')).toBeInTheDocument();
 
         const input = screen.getByPlaceholderText('Data source URL');
@@ -2696,7 +2774,7 @@ describe('comparing two projects', () => {
     render(<App />);
     const section = await loadSecond();
 
-    expect(fetchHistory).toHaveBeenCalledWith(SECOND);
+    expect(fetchHistory).toHaveBeenCalledWith(SECOND, withSignal);
     expect(await within(section).findByRole('table')).toBeInTheDocument();
     expect(within(section).getByRole('group', { name: 'Project A' })).toHaveTextContent('A: Sample data');
     expect(within(section).getByRole('group', { name: 'Project B' })).toHaveTextContent('B: example.test/…/history.json');
@@ -2828,7 +2906,7 @@ describe('data details', () => {
     render(<App />);
     await screen.findByRole('region', { name: 'Functions' });
     await loadSource('https://raw.githubusercontent.com/o/r/main/history.json?token=GHSAT0SECRET');
-    await waitFor(() => expect(fetchHistory).toHaveBeenLastCalledWith('https://raw.githubusercontent.com/o/r/main/history.json?token=GHSAT0SECRET'));
+    await waitFor(() => expect(fetchHistory).toHaveBeenLastCalledWith('https://raw.githubusercontent.com/o/r/main/history.json?token=GHSAT0SECRET', withSignal));
     await screen.findByRole('region', { name: 'Functions' });
 
     expect(panel()).not.toHaveAttribute('open');

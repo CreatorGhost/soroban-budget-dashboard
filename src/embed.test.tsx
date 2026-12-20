@@ -97,4 +97,25 @@ describe('embed view', () => {
     expect(alert).toHaveTextContent('The data could not be loaded');
     expect(alert).toHaveTextContent('Failed to fetch history: HTTP 404');
   });
+
+  // #109
+  it('cancels the old load when the source changes and never shows its error', async () => {
+    const signals: AbortSignal[] = [];
+    fetchHistory.mockImplementationOnce((_source, options) => new Promise((_resolve, reject) => {
+      if (options?.signal) signals.push(options.signal);
+      options?.signal?.addEventListener('abort', () => reject(new TypeError('Failed to fetch')));
+    }));
+    fetchHistory.mockResolvedValue(history);
+    const { rerender, unmount } = render(<Embed search="?source=https%3A%2F%2Fexample.test%2Fslow.json&function=mint" />);
+
+    rerender(<Embed search="?source=github%3A%2F%2Fo%2Fr%2Fmain%2Fh.json&function=mint" />);
+    expect(signals[0].aborted).toBe(true);
+    expect(await screen.findByRole('img', { name: 'mint · CPU instructions over 2 snapshots' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(fetchHistory).toHaveBeenLastCalledWith('github://o/r/main/h.json', { signal: expect.any(AbortSignal) });
+
+    const last = fetchHistory.mock.lastCall?.[1]?.signal;
+    unmount();
+    expect(last?.aborted).toBe(true);
+  });
 });

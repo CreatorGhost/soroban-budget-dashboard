@@ -64,15 +64,16 @@ export default function Embed({ search = window.location.search }: { search?: st
 
   useEffect(() => {
     if (params.error || !params.source) return;
-    let current = true;
+    // Cancelled when the source changes or the embed goes away (#109); a cancelled load shows nothing.
+    const controller = new AbortController();
     setState({ status: 'loading' });
-    fetchSnapshotHistory(params.source).then(
-      history => { if (current) setState({ status: 'ready', history }); },
+    fetchSnapshotHistory(params.source, { signal: controller.signal }).then(
+      history => { if (!controller.signal.aborted) setState({ status: 'ready', history }); },
       (error: unknown) => {
-        if (current) setState({ status: 'failed', message: error instanceof Error ? error.message : String(error) });
+        if (!controller.signal.aborted) setState({ status: 'failed', message: error instanceof Error ? error.message : String(error) });
       },
     );
-    return () => { current = false; };
+    return () => controller.abort();
   }, [params]);
 
   const chart = useMemo(() => {

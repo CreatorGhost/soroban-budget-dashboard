@@ -857,7 +857,7 @@ function HistoryView({ history, fetchInfo, selection: requestedSelection, onSele
 }
 
 function Dashboard() {
-  const { source, state, refresh, load } = useHistory();
+  const { source, state, refresh, load, cancel } = useHistory();
   // Kept here, so the selection survives loading another source.
   const [selection, setSelection] = useState<string[]>([]);
   // The section the charts show and the history it was chosen on. Any other history, from another
@@ -976,7 +976,8 @@ function Dashboard() {
 
   const content = (current: HistoryState) => {
     switch (current.status) {
-      case 'loading': return <LoadingScreen />;
+      // Keyed by source, so the Cancel button waits again for every new load.
+      case 'loading': return <LoadingScreen key={source} onCancel={cancel} />;
       case 'rate-limited': return <RateLimitedScreen error={current.error} />;
       case 'failed': return <ErrorScreen error={current.error} />;
       case 'empty': return <EmptyScreen />;

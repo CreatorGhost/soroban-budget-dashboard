@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { clearGithubCache, fetchSnapshotHistory, githubFetchInfo, githubRepoFromUrl, maxAgeSeconds, parseHistory, rateLimitFrom, RateLimitError } from './api';
+import { clearGithubCache, fetchSnapshotHistory, githubFetchInfo, githubRepoFromUrl, maxAgeSeconds, parseHistory, rateLimitFrom, RateLimitError, REQUEST_TIMEOUT_MS, TimeoutError } from './api';
 import { historyOrderInfo } from './snapshotOrder';
 
 // Stands in for the network on github:// reads; a response body can be read only once, so each
@@ -262,7 +262,7 @@ describe('fetchSnapshotHistory', () => {
     await expect(fetchSnapshotHistory('github://owner/repo/main/history.json')).resolves.toEqual(history);
     expect(githubFetch).toHaveBeenCalledExactlyOnceWith(
       'https://api.github.com/repos/owner/repo/contents/history.json?ref=main',
-      { headers: { Accept: 'application/vnd.github.v3.raw' } },
+      { headers: { Accept: 'application/vnd.github.v3.raw' }, signal: expect.any(AbortSignal) },
     );
   });
 
@@ -318,12 +318,12 @@ describe('fetchSnapshotHistory', () => {
       githubResponds(JSON.stringify(history), fresh60);
       const t0 = Date.UTC(2026, 9, 29, 12, 0, 0);
 
-      await fetchSnapshotHistory(url, () => t0);
-      await expect(fetchSnapshotHistory(url, () => t0 + 59_999)).resolves.toEqual(history);
+      await fetchSnapshotHistory(url, { now: () => t0 });
+      await expect(fetchSnapshotHistory(url, { now: () => t0 + 59_999 })).resolves.toEqual(history);
       expect(githubFetch).toHaveBeenCalledTimes(1);
       expect(githubFetchInfo(url)).toEqual({ fetchedAt: new Date(t0), freshUntil: new Date(t0 + 60_000) });
 
-      await fetchSnapshotHistory(url, () => t0 + 60_000);
+      await fetchSnapshotHistory(url, { now: () => t0 + 60_000 });
       expect(githubFetch).toHaveBeenCalledTimes(2);
       expect(githubFetchInfo(url)?.fetchedAt).toEqual(new Date(t0 + 60_000));
     });
@@ -331,25 +331,121 @@ describe('fetchSnapshotHistory', () => {
     it('fetches every time when the response has no max-age', async () => {
       githubResponds(JSON.stringify(history));
 
-      await fetchSnapshotHistory(url, () => 1000);
-      await fetchSnapshotHistory(url, () => 1001);
+      await fetchSnapshotHistory(url, { now: () => 1000 });
+      await fetchSnapshotHistory(url, { now: () => 1001 });
       expect(githubFetch).toHaveBeenCalledTimes(2);
     });
 
     it('keeps each URL separately', async () => {
       githubResponds(JSON.stringify(history), fresh60);
 
-      await fetchSnapshotHistory(url, () => 1000);
-      await fetchSnapshotHistory('github://owner/repo/main/other.json', () => 1001);
+      await fetchSnapshotHistory(url, { now: () => 1000 });
+      await fetchSnapshotHistory('github://owner/repo/main/other.json', { now: () => 1001 });
       expect(githubFetch).toHaveBeenCalledTimes(2);
     });
 
     it('does not keep a history that fails its checks', async () => {
       githubResponds(JSON.stringify({ snapshots: [snapshot('3.0')] }), fresh60);
 
-      await expect(fetchSnapshotHistory(url, () => 1000)).rejects.toThrow(/schema_version "3\.0"/);
+      await expect(fetchSnapshotHistory(url, { now: () => 1000 })).rejects.toThrow(/schema_version "3\.0"/);
       expect(githubFetchInfo(url)).toBeNull();
     });
+  });
+});
+
+// #109: a load can be cancelled, and it never waits for ever.
+describe('fetchSnapshotHistory time limit and cancelling', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    clearGithubCache();
+  });
+
+  const sources = [
+    { name: 'an https:// source', url: 'https://example.test/history.json' },
+    { name: 'a github:// source', url: 'github://owner/repo/main/history.json' },
+  ];
+
+  // A server that accepts the request and then sends nothing. Like fetch, it rejects when its
+  // signal is aborted, unless told to ignore the signal.
+  function silentServer({ honoursSignal = true } = {}) {
+    const server = vi.fn<typeof fetch>((_url, init) => new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (honoursSignal && signal) {
+        signal.addEventListener('abort', () => reject(new DOMException('This operation was aborted', 'AbortError')));
+      }
+    }));
+    vi.stubGlobal('fetch', server);
+    return server;
+  }
+
+  function signalOf(server: ReturnType<typeof silentServer>): AbortSignal {
+    const signal = server.mock.calls[0][1]?.signal;
+    if (!signal) throw new Error('fetch was called without a signal');
+    return signal;
+  }
+
+  it.each(sources)('stops waiting for $name after the time limit', async ({ url }) => {
+    vi.useFakeTimers();
+    const server = silentServer();
+    let settled: unknown = 'pending';
+    void fetchSnapshotHistory(url).catch((error: unknown) => { settled = error; });
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS - 1);
+    expect(settled).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBeInstanceOf(TimeoutError);
+    expect((settled as Error).message).toBe('The data source did not answer within 30 seconds, so the request was stopped. Check the address, or try again later.');
+    expect(signalOf(server).aborted).toBe(true);
+  });
+
+  it.each(sources)('stops waiting for $name even if the fetch ignores its signal', async ({ url }) => {
+    vi.useFakeTimers();
+    silentServer({ honoursSignal: false });
+    const answer = fetchSnapshotHistory(url, { timeoutMs: 1000 });
+    const check = expect(answer).rejects.toThrow(TimeoutError);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await check;
+  });
+
+  it.each(sources)('cancels $name when the caller aborts, without calling it a failure of the source', async ({ url }) => {
+    const server = silentServer();
+    const controller = new AbortController();
+    const answer = fetchSnapshotHistory(url, { signal: controller.signal });
+
+    controller.abort();
+    const error = await answer.catch((e: unknown) => e);
+    expect(error).toMatchObject({ name: 'AbortError', message: 'The request was cancelled.' });
+    expect(error).not.toBeInstanceOf(TimeoutError);
+    expect(signalOf(server).aborted).toBe(true);
+  });
+
+  it.each(sources)('makes no request to $name when the caller has already aborted', async ({ url }) => {
+    const server = silentServer();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(fetchSnapshotHistory(url, { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(server).not.toHaveBeenCalled();
+  });
+
+  it.each(sources)('leaves no timer behind after $name answers', async ({ url }) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ snapshots: [] }))));
+
+    await expect(fetchSnapshotHistory(url)).resolves.toEqual({ snapshots: [] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('can cancel the sample data too', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const answer = fetchSnapshotHistory('', { signal: controller.signal });
+
+    controller.abort();
+    await expect(answer).rejects.toMatchObject({ name: 'AbortError' });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

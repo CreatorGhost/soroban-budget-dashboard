@@ -337,11 +337,72 @@ function parseJson(text: string): unknown {
   }
 }
 
-export async function fetchSnapshotHistory(dataSourceUrl?: string, now: () => number = Date.now): Promise<SnapshotHistory> {
+// How long one load may take, from the request to the last byte of the answer (#109). A server that
+// accepts the connection and then sends nothing would otherwise keep the page loading for ever.
+export const REQUEST_TIMEOUT_MS = 30_000;
+
+// A load that took longer than its time limit. The request has been cancelled.
+export class TimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`The data source did not answer within ${timeoutMs / 1000} seconds, so the request was stopped. Check the address, or try again later.`);
+    this.name = 'TimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+function abortError(): Error {
+  return new DOMException('The request was cancelled.', 'AbortError');
+}
+
+export interface FetchOptions {
+  // Cancels the request. The promise then rejects with a DOMException named AbortError, which is not
+  // a failure of the source and must not be shown as one.
+  signal?: AbortSignal;
+  // Defaults to REQUEST_TIMEOUT_MS. The promise rejects with a TimeoutError when it runs out.
+  timeoutMs?: number;
+  // The clock for the github:// reuse, for tests.
+  now?: () => number;
+}
+
+// Loads a history. Every request, the sample data included, can be cancelled with `signal` and ends
+// after `timeoutMs` at the latest, also when the server sends nothing at all.
+export async function fetchSnapshotHistory(dataSourceUrl?: string, options: FetchOptions = {}): Promise<SnapshotHistory> {
+  const { signal, timeoutMs = REQUEST_TIMEOUT_MS, now = Date.now } = options;
+  if (signal?.aborted) throw abortError();
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel);
+  // Settles as soon as the request is stopped, even if a fetch does not honour its signal.
+  const stopped = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener('abort', () => reject(abortError()));
+  });
+  try {
+    return await Promise.race([readHistory(dataSourceUrl, controller.signal, now), stopped]);
+  } catch (error: unknown) {
+    // A cancelled request is reported as cancelled, whatever error the stopped fetch gave.
+    if (signal?.aborted) throw abortError();
+    if (timedOut) throw new TimeoutError(timeoutMs);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+async function readHistory(dataSourceUrl: string | undefined, signal: AbortSignal, now: () => number): Promise<SnapshotHistory> {
   if (!dataSourceUrl) {
     // No data source yet: show the sample history (the page labels it as sample data)
     return new Promise((resolve) => {
-      setTimeout(() => resolve(parseHistory(SAMPLE_HISTORY)), 500);
+      const timer = setTimeout(() => resolve(parseHistory(SAMPLE_HISTORY)), 500);
+      signal.addEventListener('abort', () => clearTimeout(timer));
     });
   }
 
@@ -366,6 +427,7 @@ export async function fetchSnapshotHistory(dataSourceUrl?: string, now: () => nu
         // reaches (checked 2026-10-28).
         const response = await fetch(contentsUrl(owner, repo, ref, path), {
           headers: { Accept: 'application/vnd.github.v3.raw' },
+          signal,
         });
         content = await response.text();
         if (!response.ok) {
@@ -392,7 +454,7 @@ export async function fetchSnapshotHistory(dataSourceUrl?: string, now: () => nu
   }
 
   // Standard fetch for normal URLs
-  const response = await fetch(dataSourceUrl);
+  const response = await fetch(dataSourceUrl, { signal });
   if (!response.ok) {
     const rateLimit = rateLimitFrom(response.status, name => response.headers.get(name), response.statusText);
     if (rateLimit) throw rateLimit;
